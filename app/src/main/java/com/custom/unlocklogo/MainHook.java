@@ -28,7 +28,37 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. 隐藏原通知卡片的白色半透明背景层
+        // 1. 彻底阻断单行通知卡片 (ExpandableNotificationRow) 的一切绘制（包括背景、文字、入场动画）
+        // 锁屏状态下直接跳过整个卡片的 Canvas 绘制，100% 杜绝首帧或动画期间闪现通知内容
+        try {
+            Class<?> rowClass = XposedHelpers.findClass(
+                "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow", cl
+            );
+            XposedBridge.hookAllMethods(rowClass, "dispatchDraw", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        View row = (View) param.thisObject;
+                        if (isPureLockscreen(row.getContext())) {
+                            param.setResult(null);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.hookAllMethods(rowClass, "onDraw", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        View row = (View) param.thisObject;
+                        if (isPureLockscreen(row.getContext())) {
+                            param.setResult(null);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+        } catch (Throwable ignored) {}
+
+        // 2. 阻断通知卡片背景层绘制（双保险）
         try {
             Class<?> bgViewClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.NotificationBackgroundView", cl
@@ -46,32 +76,13 @@ public class MainHook implements IXposedHookLoadPackage {
             });
         } catch (Throwable ignored) {}
 
-        // 2. 拦截通知列表容器绘制：在时钟插件下方 1.5 个图标高度处，横向居中向两边对称展开图标
+        // 3. 在通知列表容器画布上，于时钟插件下方 1.5 个图标高度处横向居中绘制各应用图标
         try {
             Class<?> nsslClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout", cl
             );
 
             XposedBridge.hookAllMethods(nsslClass, "dispatchDraw", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        ViewGroup stackLayout = (ViewGroup) param.thisObject;
-                        Context ctx = stackLayout.getContext();
-                        boolean pureLockscreen = isPureLockscreen(ctx);
-
-                        for (int i = 0; i < stackLayout.getChildCount(); i++) {
-                            View child = stackLayout.getChildAt(i);
-                            if (child.getClass().getName().contains("ExpandableNotificationRow")) {
-                                float targetAlpha = pureLockscreen ? 0.0f : 1.0f;
-                                if (child.getAlpha() != targetAlpha) {
-                                    child.setAlpha(targetAlpha);
-                                }
-                            }
-                        }
-                    } catch (Throwable ignored) {}
-                }
-
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
@@ -83,7 +94,6 @@ public class MainHook implements IXposedHookLoadPackage {
                         float density = ctx.getResources().getDisplayMetrics().density;
                         int screenWidth = ctx.getResources().getDisplayMetrics().widthPixels;
 
-                        // 收集所有活跃通知的应用主图标（按包名自动去重）
                         List<Drawable> appIcons = new ArrayList<>();
                         Set<String> seenPackages = new HashSet<>();
                         int firstVisibleRowTop = -1;
@@ -110,19 +120,15 @@ public class MainHook implements IXposedHookLoadPackage {
 
                         if (appIcons.isEmpty()) return;
 
-                        // 图标大小 32dp，图标之间横向间距 12dp
                         int count = Math.min(appIcons.size(), 7);
                         int iconSize = (int) (32 * density);
                         int itemSpacing = (int) (12 * density);
 
-                        // 计算整体总宽度，以屏幕正中心为基准向左右两边对称展开
                         int totalWidth = count * iconSize + (count - 1) * itemSpacing;
                         int[] stackLoc = new int[2];
                         stackLayout.getLocationOnScreen(stackLoc);
 
                         int startX = (screenWidth - totalWidth) / 2 - stackLoc[0];
-
-                        // 垂直距离：以原生第一条通知紧贴时间插件下方的起始高度为基准，向下再留出 1.5 个图标高度（介于 1~2 个图标大小）
                         int baseTop = (firstVisibleRowTop > 0) ? firstVisibleRowTop : (int) (210 * density - stackLoc[1]);
                         int startY = baseTop + (int) (iconSize * 1.5f);
 
