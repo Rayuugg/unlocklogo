@@ -2,10 +2,16 @@ package com.custom.unlocklogo;
 
 import android.app.KeyguardManager;
 import android.content.Context;
+import android.graphics.Canvas;
+import android.graphics.drawable.Drawable;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
-import android.widget.TextView;
+
+import java.util.ArrayList;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
@@ -22,7 +28,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. 隐藏 MIUI 锁屏通知的白色半透明卡片背景层
+        // 1. 隐藏原通知卡片的白色半透明背景层
         try {
             Class<?> bgViewClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.NotificationBackgroundView", cl
@@ -32,8 +38,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         View v = (View) param.thisObject;
-                        KeyguardManager km = (KeyguardManager) v.getContext().getSystemService(Context.KEYGUARD_SERVICE);
-                        if (km != null && km.isKeyguardLocked()) {
+                        if (isPureLockscreen(v.getContext())) {
                             param.setResult(null);
                         }
                     } catch (Throwable ignored) {}
@@ -41,63 +46,137 @@ public class MainHook implements IXposedHookLoadPackage {
             });
         } catch (Throwable ignored) {}
 
-        // 2. 拦截通知单行卡片重绘，隐藏所有文字和右半屏状态杂标，完整保留左半屏应用图标
+        // 2. 拦截通知列表容器绘制：在时钟插件下方 1.5 个图标高度处，横向居中向两边对称展开图标
         try {
-            Class<?> rowClass = XposedHelpers.findClass(
-                "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow", cl
+            Class<?> nsslClass = XposedHelpers.findClass(
+                "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout", cl
             );
-            XposedBridge.hookAllMethods(rowClass, "dispatchDraw", new XC_MethodHook() {
+
+            XposedBridge.hookAllMethods(nsslClass, "dispatchDraw", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
-                        ViewGroup row = (ViewGroup) param.thisObject;
-                        Context ctx = row.getContext();
-                        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+                        ViewGroup stackLayout = (ViewGroup) param.thisObject;
+                        Context ctx = stackLayout.getContext();
+                        boolean pureLockscreen = isPureLockscreen(ctx);
 
-                        boolean locked = (km != null && km.isKeyguardLocked());
+                        for (int i = 0; i < stackLayout.getChildCount(); i++) {
+                            View child = stackLayout.getChildAt(i);
+                            if (child.getClass().getName().contains("ExpandableNotificationRow")) {
+                                float targetAlpha = pureLockscreen ? 0.0f : 1.0f;
+                                if (child.getAlpha() != targetAlpha) {
+                                    child.setAlpha(targetAlpha);
+                                }
+                            }
+                        }
+                    } catch (Throwable ignored) {}
+                }
+
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        ViewGroup stackLayout = (ViewGroup) param.thisObject;
+                        Context ctx = stackLayout.getContext();
+                        if (!isPureLockscreen(ctx)) return;
+
+                        Canvas canvas = (Canvas) param.args[0];
+                        float density = ctx.getResources().getDisplayMetrics().density;
                         int screenWidth = ctx.getResources().getDisplayMetrics().widthPixels;
 
-                        processRowViews(row, locked, screenWidth);
-                    } catch (Throwable ignored) {}
+                        // 收集所有活跃通知的应用主图标（按包名自动去重）
+                        List<Drawable> appIcons = new ArrayList<>();
+                        Set<String> seenPackages = new HashSet<>();
+                        int firstVisibleRowTop = -1;
+
+                        for (int i = 0; i < stackLayout.getChildCount(); i++) {
+                            View child = stackLayout.getChildAt(i);
+                            if (child.getClass().getName().contains("ExpandableNotificationRow")
+                                    && child.getVisibility() == View.VISIBLE) {
+
+                                if (firstVisibleRowTop == -1) {
+                                    firstVisibleRowTop = child.getTop();
+                                }
+
+                                String pkgKey = getNotificationPackageKey(child, i);
+                                if (seenPackages.contains(pkgKey)) continue;
+
+                                Drawable icon = findMainAppIcon(child, density);
+                                if (icon != null) {
+                                    seenPackages.add(pkgKey);
+                                    appIcons.add(icon);
+                                }
+                            }
+                        }
+
+                        if (appIcons.isEmpty()) return;
+
+                        // 图标大小 32dp，图标之间横向间距 12dp
+                        int count = Math.min(appIcons.size(), 7);
+                        int iconSize = (int) (32 * density);
+                        int itemSpacing = (int) (12 * density);
+
+                        // 计算整体总宽度，以屏幕正中心为基准向左右两边对称展开
+                        int totalWidth = count * iconSize + (count - 1) * itemSpacing;
+                        int[] stackLoc = new int[2];
+                        stackLayout.getLocationOnScreen(stackLoc);
+
+                        int startX = (screenWidth - totalWidth) / 2 - stackLoc[0];
+
+                        // 垂直距离：以原生第一条通知紧贴时间插件下方的起始高度为基准，向下再留出 1.5 个图标高度（介于 1~2 个图标大小）
+                        int baseTop = (firstVisibleRowTop > 0) ? firstVisibleRowTop : (int) (210 * density - stackLoc[1]);
+                        int startY = baseTop + (int) (iconSize * 1.5f);
+
+                        for (int i = 0; i < count; i++) {
+                            Drawable d = appIcons.get(i);
+                            int left = startX + i * (iconSize + itemSpacing);
+                            int top = startY;
+                            d.setBounds(left, top, left + iconSize, top + iconSize);
+                            d.draw(canvas);
+                        }
+                    } catch (Throwable t) {
+                        XposedBridge.log(TAG + "Draw error: " + t.getMessage());
+                    }
                 }
             });
         } catch (Throwable ignored) {}
     }
 
-    private void processRowViews(View view, boolean iconOnly, int screenWidth) {
-        String className = view.getClass().getName();
+    private boolean isPureLockscreen(Context ctx) {
+        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+        return (km != null && km.isKeyguardLocked());
+    }
 
-        if (className.contains("NotificationBackgroundView")) {
-            int target = iconOnly ? View.INVISIBLE : View.VISIBLE;
-            if (view.getVisibility() != target) view.setVisibility(target);
-            return;
-        }
-
-        if (view instanceof TextView) {
-            int target = iconOnly ? View.INVISIBLE : View.VISIBLE;
-            if (view.getVisibility() != target) view.setVisibility(target);
-        } else if (view instanceof ImageView) {
-            if (!iconOnly) {
-                if (view.getVisibility() != View.VISIBLE) view.setVisibility(View.VISIBLE);
-                return;
+    private String getNotificationPackageKey(View row, int fallbackIndex) {
+        try {
+            Object entry = XposedHelpers.callMethod(row, "getEntry");
+            if (entry != null) {
+                Object sbn = XposedHelpers.callMethod(entry, "getSbn");
+                if (sbn != null) {
+                    String pkg = (String) XposedHelpers.callMethod(sbn, "getPackageName");
+                    if (pkg != null) return pkg;
+                }
             }
-            // 只要图标中心点位于屏幕左侧 1/3 区域内，一律视为应用主图标予以保留；右半屏的警告标/展开箭头全部隐藏
-            int[] loc = new int[2];
-            view.getLocationOnScreen(loc);
-            boolean isLeftAppIcon = (loc[0] < screenWidth / 3);
+        } catch (Throwable ignored) {}
+        return "row_" + fallbackIndex;
+    }
 
-            int target = isLeftAppIcon ? View.VISIBLE : View.INVISIBLE;
-            if (view.getVisibility() != target) {
-                view.setVisibility(target);
+    private Drawable findMainAppIcon(View view, float density) {
+        if (view instanceof ImageView) {
+            ImageView iv = (ImageView) view;
+            if (iv.getDrawable() != null && iv.getWidth() >= 22 * density && iv.getHeight() >= 22 * density) {
+                int[] loc = new int[2];
+                iv.getLocationOnScreen(loc);
+                if (loc[0] < 90 * density) {
+                    return iv.getDrawable();
+                }
             }
         } else if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
-            if (vg.getBackground() != null) {
-                vg.getBackground().setAlpha(iconOnly ? 0 : 255);
-            }
             for (int i = 0; i < vg.getChildCount(); i++) {
-                processRowViews(vg.getChildAt(i), iconOnly, screenWidth);
+                Drawable d = findMainAppIcon(vg.getChildAt(i), density);
+                if (d != null) return d;
             }
         }
+        return null;
     }
 }
