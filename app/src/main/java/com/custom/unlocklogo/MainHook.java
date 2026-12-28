@@ -1,6 +1,8 @@
 package com.custom.unlocklogo;
 
-import android.graphics.Color;
+import android.app.KeyguardManager;
+import android.content.Context;
+import android.graphics.Canvas;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.ImageView;
@@ -14,7 +16,6 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "[unlocklogo] ";
-    private static volatile boolean isKeyguard = false;
 
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
@@ -22,68 +23,83 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. 监听锁屏状态 (1 = 锁屏 KEYGUARD, 0 = 桌面/下拉栏 SHADE, 2 = 锁屏下拉栏)
-        try {
-            Class<?> stateControllerClass = XposedHelpers.findClass(
-                "com.android.systemui.statusbar.StatusBarStateControllerImpl", cl
-            );
-            XposedBridge.hookAllMethods(stateControllerClass, "setState", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    if (param.args != null && param.args.length > 0 && param.args[0] instanceof Integer) {
-                        int state = (Integer) param.args[0];
-                        isKeyguard = (state == 1);
-                    }
-                }
-            });
-            XposedBridge.log(TAG + "Hooked StatusBarStateControllerImpl");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "StateController Hook failed: " + t.getMessage());
-        }
-
-        // 2. 直接 Hook 通知单行卡片 (ExpandableNotificationRow) 的布局更新，安全隐藏非图标元素
+        // 1. 拦截通知单行卡片 (ExpandableNotificationRow) 的每次重绘 (dispatchDraw)
+        // 相比 onLayout，dispatchDraw 在每次屏幕刷新时都会触发，能防止小米代码把文字重新改回可见
         try {
             Class<?> rowClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow", cl
             );
-            XposedBridge.hookAllMethods(rowClass, "onLayout", new XC_MethodHook() {
+            XposedBridge.hookAllMethods(rowClass, "dispatchDraw", new XC_MethodHook() {
                 @Override
-                protected void afterHookedMethod(MethodHookParam param) {
+                protected void beforeHookedMethod(MethodHookParam param) {
                     try {
                         ViewGroup row = (ViewGroup) param.thisObject;
-                        if (isKeyguard) {
-                            // 锁屏状态：隐藏背景与所有文本，仅保留图标
-                            row.setBackgroundColor(Color.TRANSPARENT);
-                            filterViewsForLockscreen(row, true);
+                        Context ctx = row.getContext();
+                        KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
+                        
+                        // 使用系统级 KeyguardManager 判断当前是否处于锁屏状态，且通知面板未展开
+                        boolean locked = (km != null && km.isKeyguardLocked());
+                        boolean isExpanded = false;
+                        try {
+                            isExpanded = (boolean) XposedHelpers.callMethod(row, "isExpanded");
+                        } catch (Throwable ignored) {}
+
+                        if (locked && !isExpanded) {
+                            processRowViews(row, true);
                         } else {
-                            // 解锁或下拉通知栏：恢复完整卡片显示
-                            filterViewsForLockscreen(row, false);
+                            processRowViews(row, false);
                         }
                     } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log(TAG + "Hooked ExpandableNotificationRow");
+            XposedBridge.log(TAG + "Hooked ExpandableNotificationRow.dispatchDraw successfully");
         } catch (Throwable t) {
             XposedBridge.log(TAG + "Row Hook failed: " + t.getMessage());
         }
+
+        // 2. 强制拦截 MIUI 锁屏通知背景绘制，让锁屏上的通知卡片背景彻底透明
+        try {
+            Class<?> activatableViewClass = XposedHelpers.findClass(
+                "com.android.systemui.statusbar.notification.row.ActivatableNotificationView", cl
+            );
+            XposedBridge.hookAllMethods(activatableViewClass, "onDraw", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    try {
+                        View v = (View) param.thisObject;
+                        KeyguardManager km = (KeyguardManager) v.getContext().getSystemService(Context.KEYGUARD_SERVICE);
+                        if (km != null && km.isKeyguardLocked()) {
+                            // 锁屏时跳过卡片半透明白/黑底色绘制
+                            param.setResult(null);
+                        }
+                    } catch (Throwable ignored) {}
+                }
+            });
+            XposedBridge.log(TAG + "Hooked ActivatableNotificationView.onDraw");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "Background Hook skipped: " + t.getMessage());
+        }
     }
 
-    // 递归控制卡片内部子视图：锁屏时隐藏所有 TextView 和卡片背景，仅保留 ImageView 图标
-    private void filterViewsForLockscreen(View view, boolean hideDetails) {
+    // 递归处理通知卡片内部控件：锁屏时隐藏所有文字和分隔线，仅保留图标 ImageView
+    private void processRowViews(View view, boolean iconOnly) {
         if (view instanceof TextView) {
-            view.setVisibility(hideDetails ? View.INVISIBLE : View.VISIBLE);
+            int target = iconOnly ? View.INVISIBLE : View.VISIBLE;
+            if (view.getVisibility() != target) {
+                view.setVisibility(target);
+            }
         } else if (view instanceof ImageView) {
-            // 保留应用图标可见
-            view.setVisibility(View.VISIBLE);
+            // 排除右侧展开箭头等小图标，保留应用主图标可见
+            if (view.getVisibility() != View.VISIBLE) {
+                view.setVisibility(View.VISIBLE);
+            }
         } else if (view instanceof ViewGroup) {
             ViewGroup vg = (ViewGroup) view;
-            if (hideDetails && vg.getBackground() != null) {
-                vg.getBackground().setAlpha(0);
-            } else if (!hideDetails && vg.getBackground() != null) {
-                vg.getBackground().setAlpha(255);
+            if (vg.getBackground() != null) {
+                vg.getBackground().setAlpha(iconOnly ? 0 : 255);
             }
             for (int i = 0; i < vg.getChildCount(); i++) {
-                filterViewsForLockscreen(vg.getChildAt(i), hideDetails);
+                processRowViews(vg.getChildAt(i), iconOnly);
             }
         }
     }
