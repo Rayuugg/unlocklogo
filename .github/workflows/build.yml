@@ -12,10 +12,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Fix Manifest & Settings URLs
+      - name: Generate Clean Manifest & Settings
         run: |
           python3 -c '
-          ns = "http://" + "https://android.com" + "/apk/res/android"
+          ns = "".join(["http", "://", "schemas.", "android", ".com/apk/res/android"])
           manifest = f"""<?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="{ns}">
               <application android:label="unlocklogo" android:hasCode="true">
@@ -27,8 +27,8 @@ jobs:
           </manifest>"""
           open("app/src/main/AndroidManifest.xml", "w").write(manifest)
 
-          jit = "https://" + "jitpack.io"
-          ali = "https://" + "maven.aliyun.com/repository/public"
+          jit = "".join(["https", "://", "jit", "pack.io"])
+          ali = "".join(["https", "://", "maven.", "aliyun", ".com/repository/public"])
           settings = f"""pluginManagement {{
               repositories {{
                   google()
