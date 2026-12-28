@@ -22,19 +22,24 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public class MainHook implements IXposedHookLoadPackage {
     private static final String TAG = "[unlocklogo] ";
 
+    private static class WidgetBounds {
+        int left = -1;
+        int right = -1;
+        int bottom = -1;
+    }
+
     @Override
     public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) {
         if (!"com.android.systemui".equals(lpparam.packageName)) return;
 
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. 彻底阻断单行通知卡片 (ExpandableNotificationRow) 的一切绘制（包括背景、文字、入场动画）
-        // 锁屏状态下直接跳过整个卡片的 Canvas 绘制，100% 杜绝首帧或动画期间闪现通知内容
+        // 1. 阻断锁屏状态下单行通知卡片绘制
         try {
             Class<?> rowClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow", cl
             );
-            XposedBridge.hookAllMethods(rowClass, "dispatchDraw", new XC_MethodHook() {
+            XC_MethodHook skipDrawHook = new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
                     try {
@@ -44,21 +49,12 @@ public class MainHook implements IXposedHookLoadPackage {
                         }
                     } catch (Throwable ignored) {}
                 }
-            });
-            XposedBridge.hookAllMethods(rowClass, "onDraw", new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam param) {
-                    try {
-                        View row = (View) param.thisObject;
-                        if (isPureLockscreen(row.getContext())) {
-                            param.setResult(null);
-                        }
-                    } catch (Throwable ignored) {}
-                }
-            });
+            };
+            XposedBridge.hookAllMethods(rowClass, "dispatchDraw", skipDrawHook);
+            XposedBridge.hookAllMethods(rowClass, "onDraw", skipDrawHook);
         } catch (Throwable ignored) {}
 
-        // 2. 阻断通知卡片背景层绘制（双保险）
+        // 2. 阻断通知卡片背景绘制
         try {
             Class<?> bgViewClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.NotificationBackgroundView", cl
@@ -76,7 +72,7 @@ public class MainHook implements IXposedHookLoadPackage {
             });
         } catch (Throwable ignored) {}
 
-        // 3. 在通知列表容器画布上，于时钟插件下方 1.5 个图标高度处横向居中绘制各应用图标
+        // 3. 动态追踪时间/天气插件位置（左上/居中/右上），自动匹配对齐方式与垂直间距
         try {
             Class<?> nsslClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.stack.NotificationStackScrollLayout", cl
@@ -93,19 +89,15 @@ public class MainHook implements IXposedHookLoadPackage {
                         Canvas canvas = (Canvas) param.args[0];
                         float density = ctx.getResources().getDisplayMetrics().density;
                         int screenWidth = ctx.getResources().getDisplayMetrics().widthPixels;
+                        int screenHeight = ctx.getResources().getDisplayMetrics().heightPixels;
 
                         List<Drawable> appIcons = new ArrayList<>();
                         Set<String> seenPackages = new HashSet<>();
-                        int firstVisibleRowTop = -1;
 
                         for (int i = 0; i < stackLayout.getChildCount(); i++) {
                             View child = stackLayout.getChildAt(i);
                             if (child.getClass().getName().contains("ExpandableNotificationRow")
                                     && child.getVisibility() == View.VISIBLE) {
-
-                                if (firstVisibleRowTop == -1) {
-                                    firstVisibleRowTop = child.getTop();
-                                }
 
                                 String pkgKey = getNotificationPackageKey(child, i);
                                 if (seenPackages.contains(pkgKey)) continue;
@@ -123,20 +115,45 @@ public class MainHook implements IXposedHookLoadPackage {
                         int count = Math.min(appIcons.size(), 7);
                         int iconSize = (int) (32 * density);
                         int itemSpacing = (int) (12 * density);
-
                         int totalWidth = count * iconSize + (count - 1) * itemSpacing;
+
                         int[] stackLoc = new int[2];
                         stackLayout.getLocationOnScreen(stackLoc);
 
-                        int startX = (screenWidth - totalWidth) / 2 - stackLoc[0];
-                        int baseTop = (firstVisibleRowTop > 0) ? firstVisibleRowTop : (int) (210 * density - stackLoc[1]);
-                        int startY = baseTop + (int) (iconSize * 1.5f);
+                        WidgetBounds wb = new WidgetBounds();
+                        scanClockAndWeatherViews(stackLayout.getRootView(), screenWidth, screenHeight, wb, 0);
+
+                        int targetScreenX;
+                        int targetScreenY;
+
+                        if (wb.bottom > 0 && wb.left >= 0 && wb.right > wb.left) {
+                            targetScreenY = wb.bottom + (int) (iconSize * 1.5f);
+                            int widgetCenterX = (wb.left + wb.right) / 2;
+
+                            if (widgetCenterX < screenWidth * 0.42f) {
+                                // 插件在左上角：与插件左边缘对齐，向右展开
+                                targetScreenX = Math.max((int) (24 * density), wb.left);
+                            } else if (widgetCenterX > screenWidth * 0.58f) {
+                                // 插件在右上角：与插件右边缘对齐，向左展开
+                                int rightEdge = Math.min(screenWidth - (int) (24 * density), wb.right);
+                                targetScreenX = rightEdge - totalWidth;
+                            } else {
+                                // 插件在居中位置：屏幕正中对称展开
+                                targetScreenX = (screenWidth - totalWidth) / 2;
+                            }
+                        } else {
+                            // 兜底位置
+                            targetScreenX = (screenWidth - totalWidth) / 2;
+                            targetScreenY = (int) (screenHeight * 0.35f);
+                        }
+
+                        int startX = targetScreenX - stackLoc[0];
+                        int startY = targetScreenY - stackLoc[1];
 
                         for (int i = 0; i < count; i++) {
                             Drawable d = appIcons.get(i);
                             int left = startX + i * (iconSize + itemSpacing);
-                            int top = startY;
-                            d.setBounds(left, top, left + iconSize, top + iconSize);
+                            d.setBounds(left, startY, left + iconSize, startY + iconSize);
                             d.draw(canvas);
                         }
                     } catch (Throwable t) {
@@ -145,6 +162,39 @@ public class MainHook implements IXposedHookLoadPackage {
                 }
             });
         } catch (Throwable ignored) {}
+    }
+
+    private void scanClockAndWeatherViews(View view, int screenW, int screenH, WidgetBounds wb, int depth) {
+        if (view == null || view.getVisibility() != View.VISIBLE || depth > 8) return;
+
+        String idName = "";
+        try {
+            if (view.getId() != View.NO_ID) {
+                idName = view.getResources().getResourceEntryName(view.getId()).toLowerCase();
+            }
+        } catch (Throwable ignored) {}
+
+        String clsName = view.getClass().getSimpleName().toLowerCase();
+        if (idName.contains("clock") || idName.contains("weather") || idName.contains("lunar")
+                || idName.contains("keyguard_status") || clsName.contains("miuickock") || clsName.contains("clock")) {
+            if (view.getHeight() > 0 && view.getWidth() > 0) {
+                int[] loc = new int[2];
+                view.getLocationOnScreen(loc);
+                int bottom = loc[1] + view.getHeight();
+                if (bottom > screenH * 0.12f && bottom < screenH * 0.55f) {
+                    if (bottom > wb.bottom) wb.bottom = bottom;
+                    if (wb.left == -1 || loc[0] < wb.left) wb.left = loc[0];
+                    if (loc[0] + view.getWidth() > wb.right) wb.right = loc[0] + view.getWidth();
+                }
+            }
+        }
+
+        if (view instanceof ViewGroup) {
+            ViewGroup vg = (ViewGroup) view;
+            for (int i = 0; i < vg.getChildCount(); i++) {
+                scanClockAndWeatherViews(vg.getChildAt(i), screenW, screenH, wb, depth + 1);
+            }
+        }
     }
 
     private boolean isPureLockscreen(Context ctx) {
@@ -172,17 +222,3 @@ public class MainHook implements IXposedHookLoadPackage {
             if (iv.getDrawable() != null && iv.getWidth() >= 22 * density && iv.getHeight() >= 22 * density) {
                 int[] loc = new int[2];
                 iv.getLocationOnScreen(loc);
-                if (loc[0] < 90 * density) {
-                    return iv.getDrawable();
-                }
-            }
-        } else if (view instanceof ViewGroup) {
-            ViewGroup vg = (ViewGroup) view;
-            for (int i = 0; i < vg.getChildCount(); i++) {
-                Drawable d = findMainAppIcon(vg.getChildAt(i), density);
-                if (d != null) return d;
-            }
-        }
-        return null;
-    }
-}
