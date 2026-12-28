@@ -52,7 +52,10 @@ public class MainHook implements IXposedHookLoadPackage {
             };
             XposedBridge.hookAllMethods(rowClass, "dispatchDraw", skipDrawHook);
             XposedBridge.hookAllMethods(rowClass, "onDraw", skipDrawHook);
-        } catch (Throwable ignored) {}
+            XposedBridge.log(TAG + "Hooked ExpandableNotificationRow successfully");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "Row Hook error: " + t.getMessage());
+        }
 
         // 2. 阻断通知卡片背景绘制
         try {
@@ -131,18 +134,14 @@ public class MainHook implements IXposedHookLoadPackage {
                             int widgetCenterX = (wb.left + wb.right) / 2;
 
                             if (widgetCenterX < screenWidth * 0.42f) {
-                                // 插件在左上角：与插件左边缘对齐，向右展开
                                 targetScreenX = Math.max((int) (24 * density), wb.left);
                             } else if (widgetCenterX > screenWidth * 0.58f) {
-                                // 插件在右上角：与插件右边缘对齐，向左展开
                                 int rightEdge = Math.min(screenWidth - (int) (24 * density), wb.right);
                                 targetScreenX = rightEdge - totalWidth;
                             } else {
-                                // 插件在居中位置：屏幕正中对称展开
                                 targetScreenX = (screenWidth - totalWidth) / 2;
                             }
                         } else {
-                            // 兜底位置
                             targetScreenX = (screenWidth - totalWidth) / 2;
                             targetScreenY = (int) (screenHeight * 0.35f);
                         }
@@ -161,7 +160,10 @@ public class MainHook implements IXposedHookLoadPackage {
                     }
                 }
             });
-        } catch (Throwable ignored) {}
+            XposedBridge.log(TAG + "Hooked NSSL dispatchDraw successfully");
+        } catch (Throwable t) {
+            XposedBridge.log(TAG + "NSSL Hook error: " + t.getMessage());
+        }
     }
 
     private void scanClockAndWeatherViews(View view, int screenW, int screenH, WidgetBounds wb, int depth) {
@@ -218,10 +220,11 @@ public class MainHook implements IXposedHookLoadPackage {
 
     private Drawable findMainAppIcon(View view, float density) {
         if (view instanceof ImageView) {
-            ImageView iv = (ImageView) view;
-            if (iv.getDrawable() != null && iv.getWidth() >= 22 * density && iv.getHeight() >= 22 * density) {
-                int[] loc = new int[2];
-                iv.getLocationOnScreen(loc);if (loc[0] < 90 * density) {
+            ImageView iv = (ImageView) view;if (iv.getDrawable() != null && iv.getWidth() >= 22 * density && iv.getHeight() >= 22 * density) {
+int[] loc = new int[2];
+iv.getLocationOnScreen(loc);
+int posX = loc[0];
+if (posX < 90 * density) {
 return iv.getDrawable();
 }
 }
