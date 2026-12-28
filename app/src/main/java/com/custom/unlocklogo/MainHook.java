@@ -221,4 +221,17 @@ public class MainHook implements IXposedHookLoadPackage {
             ImageView iv = (ImageView) view;
             if (iv.getDrawable() != null && iv.getWidth() >= 22 * density && iv.getHeight() >= 22 * density) {
                 int[] loc = new int[2];
-                iv.getLocationOnScreen(loc);
+                iv.getLocationOnScreen(loc);if (loc[0] < 90 * density) {
+return iv.getDrawable();
+}
+}
+} else if (view instanceof ViewGroup) {
+ViewGroup vg = (ViewGroup) view;
+for (int i = 0; i < vg.getChildCount(); i++) {
+Drawable d = findMainAppIcon(vg.getChildAt(i), density);
+if (d != null) return d;
+}
+}
+return null;
+}
+}
