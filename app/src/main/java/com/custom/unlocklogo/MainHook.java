@@ -22,7 +22,7 @@ public class MainHook implements IXposedHookLoadPackage {
 
         ClassLoader cl = lpparam.classLoader;
 
-        // 1. 彻底隐藏 MIUI 锁屏通知的白色半透明卡片背景层 (NotificationBackgroundView)
+        // 1. 隐藏 MIUI 锁屏通知的白色半透明卡片背景层
         try {
             Class<?> bgViewClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.NotificationBackgroundView", cl
@@ -34,18 +34,14 @@ public class MainHook implements IXposedHookLoadPackage {
                         View v = (View) param.thisObject;
                         KeyguardManager km = (KeyguardManager) v.getContext().getSystemService(Context.KEYGUARD_SERVICE);
                         if (km != null && km.isKeyguardLocked()) {
-                            // 锁屏时直接跳过背景框绘制，让背景完全透明
                             param.setResult(null);
                         }
                     } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log(TAG + "Hooked NotificationBackgroundView.onDraw");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "BackgroundView Hook skipped: " + t.getMessage());
-        }
+        } catch (Throwable ignored) {}
 
-        // 2. 拦截通知单行卡片重绘，隐藏所有文字、展开箭头及右侧状态小图标，只留最左侧应用主图标
+        // 2. 拦截通知单行卡片重绘，隐藏所有文字和右半屏状态杂标，完整保留左半屏应用图标
         try {
             Class<?> rowClass = XposedHelpers.findClass(
                 "com.android.systemui.statusbar.notification.row.ExpandableNotificationRow", cl
@@ -59,26 +55,18 @@ public class MainHook implements IXposedHookLoadPackage {
                         KeyguardManager km = (KeyguardManager) ctx.getSystemService(Context.KEYGUARD_SERVICE);
 
                         boolean locked = (km != null && km.isKeyguardLocked());
-                        float density = ctx.getResources().getDisplayMetrics().density;
+                        int screenWidth = ctx.getResources().getDisplayMetrics().widthPixels;
 
-                        if (locked) {
-                            processRowViews(row, true, density);
-                        } else {
-                            processRowViews(row, false, density);
-                        }
+                        processRowViews(row, locked, screenWidth);
                     } catch (Throwable ignored) {}
                 }
             });
-            XposedBridge.log(TAG + "Hooked ExpandableNotificationRow.dispatchDraw");
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "Row Hook failed: " + t.getMessage());
-        }
+        } catch (Throwable ignored) {}
     }
 
-    private void processRowViews(View view, boolean iconOnly, float density) {
+    private void processRowViews(View view, boolean iconOnly, int screenWidth) {
         String className = view.getClass().getName();
 
-        // 如果是背景图层直接控制可见性
         if (className.contains("NotificationBackgroundView")) {
             int target = iconOnly ? View.INVISIBLE : View.VISIBLE;
             if (view.getVisibility() != target) view.setVisibility(target);
@@ -93,12 +81,12 @@ public class MainHook implements IXposedHookLoadPackage {
                 if (view.getVisibility() != View.VISIBLE) view.setVisibility(View.VISIBLE);
                 return;
             }
-            // 判断是否为最左侧的应用主图标：主图标通常宽度大于 20dp 且位于屏幕左侧区域 (X 坐标小于 120dp)
+            // 只要图标中心点位于屏幕左侧 1/3 区域内，一律视为应用主图标予以保留；右半屏的警告标/展开箭头全部隐藏
             int[] loc = new int[2];
             view.getLocationOnScreen(loc);
-            boolean isMainAppIcon = (view.getWidth() >= 20 * density) && (loc[0] < 120 * density);
+            boolean isLeftAppIcon = (loc[0] < screenWidth / 3);
 
-            int target = isMainAppIcon ? View.VISIBLE : View.INVISIBLE;
+            int target = isLeftAppIcon ? View.VISIBLE : View.INVISIBLE;
             if (view.getVisibility() != target) {
                 view.setVisibility(target);
             }
@@ -108,7 +96,7 @@ public class MainHook implements IXposedHookLoadPackage {
                 vg.getBackground().setAlpha(iconOnly ? 0 : 255);
             }
             for (int i = 0; i < vg.getChildCount(); i++) {
-                processRowViews(vg.getChildAt(i), iconOnly, density);
+                processRowViews(vg.getChildAt(i), iconOnly, screenWidth);
             }
         }
     }
